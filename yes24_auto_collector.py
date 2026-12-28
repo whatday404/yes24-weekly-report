@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-YES24 IT·모바일 / 경제·경영 TOP 100 + 우리 팀 도서 21종 판매지수 자동 수집 스크립트
-실행 환경: 내 PC(Python 3) 또는 Google Colab
+YES24 IT·모바일 / 경제·경영 TOP 100 + 신간 + 우리 팀 도서 21종 판매지수 자동 수집 스크립트
+실행 환경: GitHub Actions / 내 PC(Python 3) / Google Colab
 필수 패키지 설치: pip install requests beautifulsoup4 pandas
 """
+
 import re
 import time
 from datetime import datetime
@@ -17,16 +18,16 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/122.0.0.0 Safari/537.36"
     ),
-    "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8",
+    "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
-# 예스24 국내도서 주간 베스트셀러 카테고리 번호
+# 예스24 국내도서 카테고리 번호
 CATEGORIES = {
     "IT·모바일": "001001003",
     "경제·경영": "001001025",
 }
 
-# 우리 팀 추적 도서 21종 (전종 개별 goods URL)
+# 우리 팀 추적 도서 21종 (분야, 도서명, goods_id)
 TEAM_BOOKS = [
     ("경제·경영", "제미나이 주식투자", "184276313"),
     ("경제·경영", "나도 해볼까? 요즘 코인 투자", "189752153"),
@@ -52,110 +53,219 @@ TEAM_BOOKS = [
 ]
 
 
+def clean_author(raw: str) -> str:
+    """저자명에서 '정보 더 보기/감추기' 이후 중복 텍스트와 불필요한 공백 제거"""
+    if not raw:
+        return ""
+    s = str(raw).strip()
+    if "정보 더 보기" in s:
+        s = s.split("정보 더 보기")[0].strip()
+    s = re.sub(r"\s+저$", "", s)
+    s = re.sub(r"\s*,\s*", ", ", s)
+    s = re.sub(r"\s*/\s*", " / ", s)
+    return s.strip()
+
+
+def extract_number(text: str) -> str:
+    """문자열에서 숫자만 추출"""
+    if not text:
+        return "0"
+    digits = re.sub(r"[^0-9]", "", text)
+    return digits if digits else "0"
+
+
 def fetch_bestseller_top100(category_name: str, category_number: str) -> list[dict]:
-    """YES24 주간 베스트셀러 1~100위(페이지 1~5, 각 20~24권) 수집"""
+    """YES24 주간 베스트셀러 1~100위 수집"""
     rows = []
     today = datetime.now().strftime("%Y-%m-%d")
 
     for page in range(1, 6):
         url = (
-            f"https://www.yes24.com/Product/Category/BestSeller"
+            "https://www.yes24.com/Product/Category/BestSeller"
             f"?categoryNumber={category_number}&pageNumber={page}&pageSize=24"
         )
-        res = requests.get(url, headers=HEADERS, timeout=15)
-        res.raise_for_status()
-        soup = BeautifulSoup(res.text, "html.parser")
+        try:
+            res = requests.get(url, headers=HEADERS, timeout=15)
+            res.raise_for_status()
+        except Exception as e:
+            print(f"[오류] {category_name} 베스트셀러 {page}페이지 요청 실패: {e}")
+            continue
 
+        soup = BeautifulSoup(res.text, "html.parser")
         items = soup.select("ul#yesBestList > li")
         if not items:
             break
 
         for item in items:
-            rank_el = item.select_one("em.ico.rank")
+            rank_el = item.select_one(".ico.rank")
             title_el = item.select_one("a.gd_name")
-            auth_el = item.select_one("span.authPub.info_auth")
-            pub_el = item.select_one("span.authPub.info_pub")
-            date_el = item.select_one("span.authPub.info_date")
-            price_el = item.select_one("strong.txt_num em.yes_b")
-            sales_el = item.select_one("span.saleNum")
-
-            if not title_el:
+            if not rank_el or not title_el:
                 continue
 
-            rank = int(rank_el.get_text(strip=True)) if rank_el and rank_el.get_text(strip=True).isdigit() else len(rows) + 1
+            rank = int(extract_number(rank_el.get_text(strip=True)))
             if rank > 100:
                 continue
 
+            title = title_el.get_text(strip=True)
             href = title_el.get("href", "")
-            full_url = f"https://www.yes24.com{href}" if href.startswith("/") else href
-            sales_txt = sales_el.get_text(strip=True) if sales_el else ""
-            sales_num = int(re.sub(r"[^0-9]", "", sales_txt)) if re.search(r"\d+", sales_txt) else None
+            link = f"https://www.yes24.com{href}" if href.startswith("/") else href
+
+            author_el = item.select_one(".authPub.info_auth")
+            author = clean_author(author_el.get_text(" ", strip=True) if author_el else "")
+
+            pub_el = item.select_one(".authPub.info_pub a")
+            pub = pub_el.get_text(strip=True) if pub_el else ""
+
+            date_el = item.select_one(".authPub.info_date")
+            pub_date = date_el.get_text(strip=True) if date_el else ""
+
+            price_el = item.select_one(".info_price .yes_b")
+            price = price_el.get_text(strip=True) if price_el else ""
+
+            sales_el = item.select_one(".saleNum")
+            sales_index = extract_number(sales_el.get_text(strip=True)) if sales_el else "0"
 
             rows.append({
                 "수집일": today,
                 "분야": category_name,
                 "순위": rank,
-                "도서명": title_el.get_text(strip=True),
-                "저자": auth_el.get_text(" ", strip=True) if auth_el else "",
-                "출판사": pub_el.get_text(strip=True) if pub_el else "",
-                "출간일": date_el.get_text(strip=True) if date_el else "",
-                "판매가": price_el.get_text(strip=True) if price_el else "",
-                "판매지수": sales_num,
-                "상품링크": full_url,
+                "도서명": title,
+                "저자": author,
+                "출판사": pub,
+                "출간일": pub_date,
+                "판매가": price,
+                "판매지수": sales_index,
+                "상품링크": link,
             })
 
-        time.sleep(0.8)  # 서버 부하 방지
+        time.sleep(0.5)
+
+    return rows
+
+
+def fetch_new_books(category_name: str, category_number: str, limit: int = 24) -> list[dict]:
+    """YES24 분야별 최신 신간(새로나온 책) 수집"""
+    rows = []
+    today = datetime.now().strftime("%Y-%m-%d")
+    url = (
+        "https://www.yes24.com/Product/Category/NewProduct"
+        f"?categoryNumber={category_number}&pageNumber=1&pageSize={limit}"
+    )
+    try:
+        res = requests.get(url, headers=HEADERS, timeout=15)
+        res.raise_for_status()
+    except Exception as e:
+        print(f"[오류] {category_name} 신간 요청 실패: {e}")
+        return rows
+
+    soup = BeautifulSoup(res.text, "html.parser")
+    items = soup.select("ul#yesNewList > li") or soup.select("ul#yesBestList > li")
+
+    for item in items:
+        title_el = item.select_one("a.gd_name")
+        if not title_el:
+            continue
+
+        title = title_el.get_text(strip=True)
+        href = title_el.get("href", "")
+        link = f"https://www.yes24.com{href}" if href.startswith("/") else href
+
+        author_el = item.select_one(".authPub.info_auth")
+        author = clean_author(author_el.get_text(" ", strip=True) if author_el else "")
+
+        pub_el = item.select_one(".authPub.info_pub a")
+        pub = pub_el.get_text(strip=True) if pub_el else ""
+
+        date_el = item.select_one(".authPub.info_date")
+        pub_date = date_el.get_text(strip=True) if date_el else ""
+
+        price_el = item.select_one(".info_price .yes_b")
+        price = price_el.get_text(strip=True) if price_el else ""
+
+        sales_el = item.select_one(".saleNum")
+        sales_index = extract_number(sales_el.get_text(strip=True)) if sales_el else "0"
+
+        rows.append({
+            "수집일": today,
+            "분야": category_name,
+            "도서명": title,
+            "저자": author,
+            "출판사": pub,
+            "출간일": pub_date,
+            "판매가": price,
+            "판매지수": sales_index,
+            "상품링크": link,
+        })
 
     return rows
 
 
 def fetch_team_sales() -> list[dict]:
-    """우리 팀 도서 21종 개별 상품 페이지 판매지수 수집"""
+    """우리 팀 도서 21종 상품 페이지에서 판매지수 직접 수집"""
     rows = []
     today = datetime.now().strftime("%Y-%m-%d")
 
     for category, title, goods_id in TEAM_BOOKS:
         url = f"https://www.yes24.com/product/goods/{goods_id}"
+        sales_index = "0"
         try:
             res = requests.get(url, headers=HEADERS, timeout=15)
             res.raise_for_status()
             soup = BeautifulSoup(res.text, "html.parser")
-            sales_el = soup.select_one("span.gd_sellNum")
-            sales_txt = sales_el.get_text(" ", strip=True) if sales_el else ""
-            m = re.search(r"판매지수\s*([0-9,]+)", sales_txt)
-            sales_num = int(m.group(1).replace(",", "")) if m else None
+            sales_el = soup.select_one(".gd_sellNum")
+            if sales_el:
+                m = re.search(r"판매지수\s*([0-9,]+)", sales_el.get_text(" ", strip=True))
+                if m:
+                    sales_index = m.group(1).replace(",", "")
         except Exception as e:
-            sales_num = None
-            print(f"[경고] {title} ({goods_id}) 조회 실패: {e}")
+            print(f"[오류] 팀 도서({title}, {goods_id}) 조회 실패: {e}")
 
         rows.append({
             "수집일": today,
             "분야": category,
             "도서명": title,
             "goods_id": goods_id,
-            "판매지수": sales_num,
+            "판매지수": sales_index,
             "상품링크": url,
         })
-        time.sleep(0.5)
+        time.sleep(0.4)
 
     return rows
 
 
-if __name__ == "__main__":
+def main():
     date_tag = datetime.now().strftime("%Y%m%d")
 
-    all_best = []
-    for cat_name, cat_no in CATEGORIES.items():
-        print(f"[{cat_name}] TOP 100 수집 중...")
-        all_best.extend(fetch_bestseller_top100(cat_name, cat_no))
+    # 1. 베스트셀러 TOP 100 수집
+    top100_rows = []
+    for cat_name, cat_num in CATEGORIES.items():
+        print(f"[수집 중] {cat_name} 베스트셀러 TOP 100...")
+        top100_rows.extend(fetch_bestseller_top100(cat_name, cat_num))
 
-    df_best = pd.DataFrame(all_best)
-    best_file = f"yes24_top100_{date_tag}.csv"
-    df_best.to_csv(best_file, index=False, encoding="utf-8-sig")
-    print(f"-> 저장 완료: {best_file} ({len(df_best)}건)")
+    top100_df = pd.DataFrame(top100_rows)
+    top100_file = f"yes24_top100_{date_tag}.csv"
+    top100_df.to_csv(top100_file, index=False, encoding="utf-8-sig")
+    print(f"[완료] {top100_file} 저장 ({len(top100_df)}행)")
 
-    print("[우리 팀 21종] 개별 판매지수 수집 중...")
-    df_team = pd.DataFrame(fetch_team_sales())
+    # 2. 신간(새로나온 책) 별도 수집
+    new_rows = []
+    for cat_name, cat_num in CATEGORIES.items():
+        print(f"[수집 중] {cat_name} 최신 신간...")
+        new_rows.extend(fetch_new_books(cat_name, cat_num, limit=24))
+
+    new_df = pd.DataFrame(new_rows)
+    new_file = f"yes24_new_{date_tag}.csv"
+    new_df.to_csv(new_file, index=False, encoding="utf-8-sig")
+    print(f"[완료] {new_file} 저장 ({len(new_df)}행)")
+
+    # 3. 우리 팀 도서 21종 판매지수 수집
+    print("[수집 중] 우리 팀 도서 21종 판매지수...")
+    team_rows = fetch_team_sales()
+    team_df = pd.DataFrame(team_rows)
     team_file = f"yes24_team_sales_{date_tag}.csv"
-    df_team.to_csv(team_file, index=False, encoding="utf-8-sig")
-    print(f"-> 저장 완료: {team_file} ({len(df_team)}건)")
+    team_df.to_csv(team_file, index=False, encoding="utf-8-sig")
+    print(f"[완료] {team_file} 저장 ({len(team_df)}행)")
+
+
+if __name__ == "__main__":
+    main()
