@@ -14,11 +14,10 @@ def main():
 
     creds_info = json.loads(creds_json)
     creds = service_account.Credentials.from_service_account_info(
-        creds_info, scopes=["https://www.googleapis.com/auth/drive.file"]
+        creds_info, scopes=["https://www.googleapis.com/auth/drive"]
     )
     service = build("drive", "v3", credentials=creds)
 
-    # 저장소 내 생성된 yes24 CSV 파일 찾기 (하위 폴더 포함)
     csv_files = glob.glob("**/*.csv", recursive=True)
     target_files = [
         f for f in csv_files
@@ -31,19 +30,32 @@ def main():
 
     for file_path in target_files:
         file_name = os.path.basename(file_path)
-        # 같은 이름의 파일이 폴더에 이미 있으면 중복 생성 대신 덮어쓰기(업데이트)
         query = f"name='{file_name}' and '{folder_id}' in parents and trashed=false"
-        existing = service.files().list(q=query, fields="files(id, name)").execute().get("files", [])
+        existing = service.files().list(
+            q=query,
+            fields="files(id, name)",
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True
+        ).execute().get("files", [])
 
         media = MediaFileUpload(file_path, mimetype="text/csv", resumable=True)
 
         if existing:
             file_id = existing[0]["id"]
-            service.files().update(fileId=file_id, media_body=media).execute()
+            service.files().update(
+                fileId=file_id,
+                media_body=media,
+                supportsAllDrives=True
+            ).execute()
             print(f"업데이트 완료: {file_name}")
         else:
             file_metadata = {"name": file_name, "parents": [folder_id]}
-            service.files().create(body=file_metadata, media_body=media, fields="id").execute()
+            service.files().create(
+                body=file_metadata,
+                media_body=media,
+                fields="id",
+                supportsAllDrives=True
+            ).execute()
             print(f"신규 업로드 완료: {file_name}")
 
 if __name__ == "__main__":
