@@ -9,9 +9,16 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: yes24-weekly-report
+  cancel-in-progress: false
+
 jobs:
   collect-and-build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TZ: Asia/Seoul
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -24,6 +31,15 @@ jobs:
       - name: Install dependencies
         run: pip install requests beautifulsoup4 pandas openpyxl lxml google-api-python-client google-auth
 
+      - name: Run offline regression tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Set report date
+        run: echo "REPORT_DATE=$(date +%Y%m%d)" >> "$GITHUB_ENV"
+
+      - name: Collect and validate YES24 TOP100
+        run: python market_collector.py
+
       - name: Run YES24 collector
         env:
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
@@ -34,7 +50,7 @@ jobs:
         run: python news_collector.py
 
       - name: Build HTML report
-        run: python build_report.py
+        run: python build_report.py --require-today
 
       - name: Upload CSV to Google Drive
         env:
@@ -46,6 +62,8 @@ jobs:
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add .
-          git commit -m "chore: weekly YES24 report update" || echo "No changes to commit"
-          git push
+          git add "yes24_top100_${REPORT_DATE}.csv" "yes24_team_sales_${REPORT_DATE}.csv" "data/weekly_news_${REPORT_DATE}.csv" index.html
+          if git diff --cached --quiet; then echo "No changes to commit"; else
+            git commit -m "chore: weekly YES24 report update"
+            git push
+          fi
