@@ -1,16 +1,27 @@
-# -*- coding: utf-8 -*-
-"""
-YES24 IT·모바일 / 경제·경영 TOP 100 + 신간 + 우리 팀 도서 21종 판매지수 자동 수집 스크립트
-실행 환경: GitHub Actions / 내 PC(Python 3) / Google Colab
-필수 패키지 설치: pip install requests beautifulsoup4 pandas
-"""
-
+import io
+import os
 import re
 import time
-from datetime import datetime
+import json
+from datetime import datetime, timedelta
+from typing import Dict, List, Optional, Tuple
+
+import pandas as pd
 import requests
 from bs4 import BeautifulSoup
-import pandas as pd
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
+
+# ==========================================
+# 설정값 (환경에 맞게 필요시 수정)
+# ==========================================
+# 공유 드라이브 내 '우리팀_도서목록.xlsx' 파일 ID
+BOOKLIST_FILE_ID = "1kHkSCVmd4Bc79ue8WWMO9EUsXspfn3QP"
+# 'yes24-uploader' 공유 드라이브(또는 루트 폴더) ID
+PARENT_FOLDER_ID = os.environ.get("GDRIVE_FOLDER_ID", "0AGSQQU9dfbdlUk9PVA")
+# 수집된 CSV를 저장할 하위 폴더 이름
+DATA_FOLDER_NAME = "data"
 
 HEADERS = {
     "User-Agent": (
@@ -21,250 +32,280 @@ HEADERS = {
     "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
-# 예스24 국내도서 카테고리 번호
-CATEGORIES = {
-    "IT·모바일": "001001003",
-    "경제·경영": "001001025",
-}
-
-# 우리 팀 추적 도서 21종 (분야, 도서명, goods_id)
-TEAM_BOOKS = [
-    ("경제·경영", "제미나이 주식투자", "184276313"),
-    ("경제·경영", "나도 해볼까? 요즘 코인 투자", "189752153"),
-    ("경제·경영", "제로클릭", "171566846"),
-    ("IT·모바일", "포토샵+일러스트레이터 CC 2026 무작정 따라하기", "170998602"),
-    ("IT·모바일", "웹소설 오늘부터 씁니다", "199799560"),
-    ("사회·정치", "전국 1등급 족보로 완성하는 디지털교육연구대회", "184394026"),
-    ("IT·모바일", "교실이 달라진다! 선생님을 위한 제미나이 노트북", "199976981"),
-    ("IT·모바일", "GPT-6 아스트라 무작정 따라하기", "202247521"),
-    ("IT·모바일", "매일 30초 엑셀 레벨업", "199466743"),
-    ("경제·경영", "잼비의 첫 재테크", "193409072"),
-    ("IT·모바일", "캔바로 만든 디자인, 돈이 됩니다", "190216116"),
-    ("IT·모바일", "AI 디자인", "199441409"),
-    ("경제·경영", "2027 대한민국 트렌드", "195776621"),
-    ("IT·모바일", "프리미어 프로 + 애프터 이펙트 CC 2026 무작정 따라하기", "176914166"),
-    ("IT·모바일", "첫 바이브 코딩 무작정 따라하기", "195074161"),
-    ("IT·모바일", "AI 편집 디자인", "196019732"),
-    ("IT·모바일", "고민하는 교사를 위한 AI 에듀테크 무작정 따라하기", "203593557"),
-    ("IT·모바일", "제미나이, 저는 이렇게 쓰고 있어요", "194327921"),
-    ("IT·모바일", "AI 영상 제작", "127102247"),
-    ("예술", "마음 속 캐릭터를 만들 수 있게 돕습니다", "180485701"),
-    ("경제·경영", "ETF 쉽게 고르기", "204325250"),
-]
+REQUEST_DELAY_SEC = 1.5  # 요청 간 지연 시간 (초)
+MAX_RETRIES = 2          # 판매지수 0 또는 오류 시 재시도 횟수
 
 
-def clean_author(raw: str) -> str:
-    """저자명에서 '정보 더 보기/감추기' 이후 중복 텍스트와 불필요한 공백 제거"""
-    if not raw:
-        return ""
-    s = str(raw).strip()
-    if "정보 더 보기" in s:
-        s = s.split("정보 더 보기")[0].strip()
-    s = re.sub(r"\s+저$", "", s)
-    s = re.sub(r"\s*,\s*", ", ", s)
-    s = re.sub(r"\s*/\s*", " / ", s)
-    return s.strip()
-
-
-def extract_number(text: str) -> str:
-    """문자열에서 숫자만 추출"""
-    if not text:
-        return "0"
-    digits = re.sub(r"[^0-9]", "", text)
-    return digits if digits else "0"
-
-
-def fetch_bestseller_top100(category_name: str, category_number: str) -> list[dict]:
-    """YES24 주간 베스트셀러 1~100위 수집"""
-    rows = []
-    today = datetime.now().strftime("%Y-%m-%d")
-
-    for page in range(1, 6):
-        url = (
-            "https://www.yes24.com/Product/Category/BestSeller"
-            f"?categoryNumber={category_number}&pageNumber={page}&pageSize=24"
+def get_drive_service():
+    """GitHub Actions 환경 변수(GDRIVE_SERVICE_ACCOUNT_JSON) 또는 로컬 키 파일로 Drive API 인증"""
+    sa_json = os.environ.get("GDRIVE_SERVICE_ACCOUNT_JSON")
+    if sa_json:
+        info = json.loads(sa_json)
+        creds = service_account.Credentials.from_service_account_info(
+            info, scopes=["https://www.googleapis.com/auth/drive"]
         )
-        try:
-            res = requests.get(url, headers=HEADERS, timeout=15)
-            res.raise_for_status()
-        except Exception as e:
-            print(f"[오류] {category_name} 베스트셀러 {page}페이지 요청 실패: {e}")
-            continue
-
-        soup = BeautifulSoup(res.text, "html.parser")
-        items = soup.select("ul#yesBestList > li")
-        if not items:
-            break
-
-        for item in items:
-            rank_el = item.select_one(".ico.rank")
-            title_el = item.select_one("a.gd_name")
-            if not rank_el or not title_el:
-                continue
-
-            rank = int(extract_number(rank_el.get_text(strip=True)))
-            if rank > 100:
-                continue
-
-            title = title_el.get_text(strip=True)
-            href = title_el.get("href", "")
-            link = f"https://www.yes24.com{href}" if href.startswith("/") else href
-
-            author_el = item.select_one(".authPub.info_auth")
-            author = clean_author(author_el.get_text(" ", strip=True) if author_el else "")
-
-            pub_el = item.select_one(".authPub.info_pub a")
-            pub = pub_el.get_text(strip=True) if pub_el else ""
-
-            date_el = item.select_one(".authPub.info_date")
-            pub_date = date_el.get_text(strip=True) if date_el else ""
-
-            price_el = item.select_one(".info_price .yes_b")
-            price = price_el.get_text(strip=True) if price_el else ""
-
-            sales_el = item.select_one(".saleNum")
-            sales_index = extract_number(sales_el.get_text(strip=True)) if sales_el else "0"
-
-            rows.append({
-                "수집일": today,
-                "분야": category_name,
-                "순위": rank,
-                "도서명": title,
-                "저자": author,
-                "출판사": pub,
-                "출간일": pub_date,
-                "판매가": price,
-                "판매지수": sales_index,
-                "상품링크": link,
-            })
-
-        time.sleep(0.5)
-
-    return rows
+    elif os.path.exists("service_account.json"):
+        creds = service_account.Credentials.from_service_account_file(
+            "service_account.json", scopes=["https://www.googleapis.com/auth/drive"]
+        )
+    else:
+        raise RuntimeError(
+            "Google Drive 인증 정보가 없습니다. "
+            "GDRIVE_SERVICE_ACCOUNT_JSON 환경 변수 또는 service_account.json 파일을 확인하세요."
+        )
+    return build("drive", "v3", credentials=creds)
 
 
-def fetch_new_books(category_name: str, category_number: str, limit: int = 24) -> list[dict]:
-    """YES24 분야별 최신 신간(새로나온 책) 수집"""
-    rows = []
-    today = datetime.now().strftime("%Y-%m-%d")
-    url = (
-        "https://www.yes24.com/Product/Category/NewProduct"
-        f"?categoryNumber={category_number}&pageNumber=1&pageSize={limit}"
+def find_or_create_data_folder(service, parent_id: str, folder_name: str = DATA_FOLDER_NAME) -> str:
+    """yes24-uploader 내 'data' 폴더 ID를 찾고 없으면 생성"""
+    query = (
+        f"'{parent_id}' in parents and name = '{folder_name}' "
+        "and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
     )
-    try:
-        res = requests.get(url, headers=HEADERS, timeout=15)
-        res.raise_for_status()
-    except Exception as e:
-        print(f"[오류] {category_name} 신간 요청 실패: {e}")
-        return rows
+    res = (
+        service.files()
+        .list(
+            q=query,
+            fields="files(id, name)",
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        )
+        .execute()
+    )
+    files = res.get("files", [])
+    if files:
+        return files[0]["id"]
 
-    soup = BeautifulSoup(res.text, "html.parser")
-    items = soup.select("ul#yesNewList > li") or soup.select("ul#yesBestList > li")
+    meta = {
+        "name": folder_name,
+        "mimeType": "application/vnd.google-apps.folder",
+        "parents": [parent_id],
+    }
+    folder = service.files().create(body=meta, fields="id", supportsAllDrives=True).execute()
+    return folder["id"]
 
-    for item in items:
-        title_el = item.select_one("a.gd_name")
-        if not title_el:
+
+def extract_goods_id(url: str) -> Optional[str]:
+    """YES24 상품 URL에서 goods_id(숫자) 추출"""
+    if not url or not isinstance(url, str):
+        return None
+    m = re.search(r"/goods/(\d+)", url)
+    if m:
+        return m.group(1)
+    m = re.search(r"(\d{6,})", url)
+    return m.group(1) if m else None
+
+
+def load_team_books_from_drive(service, file_id: str) -> List[Dict[str, str]]:
+    """Google Drive의 '우리팀_도서목록.xlsx'를 읽어 추적여부가 'O'인 도서 목록 반환"""
+    request = service.files().get_media(fileId=file_id, supportsAllDrives=True)
+    buf = io.BytesIO()
+    downloader = MediaIoBaseDownload(buf, request)
+    done = False
+    while not done:
+        _, done = downloader.next_chunk()
+    buf.seek(0)
+
+    df = pd.read_excel(buf)
+    df.columns = [str(c).strip() for c in df.columns]
+
+    books = []
+    for _, row in df.iterrows():
+        track = str(row.get("추적여부", "")).strip().upper()
+        if track != "O":
             continue
-
-        title = title_el.get_text(strip=True)
-        href = title_el.get("href", "")
-        link = f"https://www.yes24.com{href}" if href.startswith("/") else href
-
-        author_el = item.select_one(".authPub.info_auth")
-        author = clean_author(author_el.get_text(" ", strip=True) if author_el else "")
-
-        pub_el = item.select_one(".authPub.info_pub a")
-        pub = pub_el.get_text(strip=True) if pub_el else ""
-
-        date_el = item.select_one(".authPub.info_date")
-        pub_date = date_el.get_text(strip=True) if date_el else ""
-
-        price_el = item.select_one(".info_price .yes_b")
-        price = price_el.get_text(strip=True) if price_el else ""
-
-        sales_el = item.select_one(".saleNum")
-        sales_index = extract_number(sales_el.get_text(strip=True)) if sales_el else "0"
-
-        rows.append({
-            "수집일": today,
-            "분야": category_name,
-            "도서명": title,
-            "저자": author,
-            "출판사": pub,
-            "출간일": pub_date,
-            "판매가": price,
-            "판매지수": sales_index,
-            "상품링크": link,
-        })
-
-    return rows
+        link = str(row.get("링크", "")).strip()
+        goods_id = extract_goods_id(link)
+        if not goods_id:
+            continue
+        title_hint = str(row.get("도서명", "")).strip()
+        if title_hint.lower() == "nan":
+            title_hint = ""
+        books.append({"goods_id": goods_id, "url": link, "title_hint": title_hint})
+    return books
 
 
-def fetch_team_sales() -> list[dict]:
-    """우리 팀 도서 21종 상품 페이지에서 판매지수 직접 수집"""
+def load_latest_team_sales(service, data_folder_id: str) -> Dict[str, Dict]:
+    """data 폴더에서 가장 최근 yes24_team_sales_*.csv 파일을 읽어 직전값 캐시로 반환"""
+    query = (
+        f"'{data_folder_id}' in parents and name contains 'yes24_team_sales_' "
+        "and mimeType = 'text/csv' and trashed = false"
+    )
+    res = (
+        service.files()
+        .list(
+            q=query,
+            fields="files(id, name)",
+            orderBy="name desc",
+            pageSize=1,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        )
+        .execute()
+    )
+    files = res.get("files", [])
+    if not files:
+        return {}
+
+    latest_file_id = files[0]["id"]
+    print(f"[INFO] 직전 데이터 참조 파일: {files[0]['name']}")
+    request = service.files().get_media(fileId=latest_file_id, supportsAllDrives=True)
+    buf = io.BytesIO()
+    downloader = MediaIoBaseDownload(buf, request)
+    done = False
+    while not done:
+        _, done = downloader.next_chunk()
+    buf.seek(0)
+
+    prev_df = pd.read_csv(buf)
+    cache = {}
+    for _, r in prev_df.iterrows():
+        gid = str(r.get("goods_id", "")).strip()
+        if gid:
+            cache[gid] = r.to_dict()
+    return cache
+
+
+def fetch_book_detail(goods_id: str) -> Tuple[str, str, int]:
+    """YES24 상품 상세 페이지에서 (도서명, 분야, 판매지수) 수집"""
+    url = f"https://www.yes24.com/product/goods/{goods_id}"
+    resp = requests.get(url, headers=HEADERS, timeout=15)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+
+    # 도서명
+    title_el = soup.select_one("h2.gd_name")
+    title = title_el.get_text(strip=True) if title_el else ""
+
+    # 분야 (카테고리 경로에서 상위 2단계 추출)
+    cat_els = soup.select("#infoset_goodsCate div.infoSetCont_wrap dl dd ul li a")
+    category = ""
+    if cat_els:
+        cats = [el.get_text(strip=True) for el in cat_els[:3] if el.get_text(strip=True)]
+        category = " > ".join(cats)
+
+    # 판매지수
+    sales_index = 0
+    sell_el = soup.select_one("span.gd_sellNum")
+    if sell_el:
+        text = sell_el.get_text(" ", strip=True)
+        m = re.search(r"판매지수\s*([\d,]+)", text)
+        if m:
+            sales_index = int(m.group(1).replace(",", ""))
+
+    return title, category, sales_index
+
+
+def collect_team_sales(books: List[Dict[str, str]], prev_cache: Dict[str, Dict], today_str: str) -> pd.DataFrame:
+    """우리 팀 도서 목록의 판매지수를 수집 (지연 + 2회 재시도 + 직전값 유지)"""
     rows = []
-    today = datetime.now().strftime("%Y-%m-%d")
+    for idx, book in enumerate(books, start=1):
+        gid = book["goods_id"]
+        title = book["title_hint"]
+        category = ""
+        sales_index = 0
+        status = "OK"
 
-    for category, title, goods_id in TEAM_BOOKS:
-        url = f"https://www.yes24.com/product/goods/{goods_id}"
-        sales_index = "0"
-        try:
-            res = requests.get(url, headers=HEADERS, timeout=15)
-            res.raise_for_status()
-            soup = BeautifulSoup(res.text, "html.parser")
-            sales_el = soup.select_one(".gd_sellNum")
-            if sales_el:
-                m = re.search(r"판매지수\s*([0-9,]+)", sales_el.get_text(" ", strip=True))
-                if m:
-                    sales_index = m.group(1).replace(",", "")
-        except Exception as e:
-            print(f"[오류] 팀 도서({title}, {goods_id}) 조회 실패: {e}")
+        for attempt in range(1, MAX_RETRIES + 2):
+            try:
+                fetched_title, fetched_cat, fetched_sales = fetch_book_detail(gid)
+                if fetched_title:
+                    title = fetched_title
+                if fetched_cat:
+                    category = fetched_cat
+                if fetched_sales > 0:
+                    sales_index = fetched_sales
+                    status = "OK"
+                    break
+                else:
+                    print(f"[WARN] ({idx}/{len(books)}) {gid} 판매지수 0 감지 (시도 {attempt}/{MAX_RETRIES + 1})")
+                    status = "ZERO_RETRY"
+            except Exception as e:
+                print(f"[ERROR] ({idx}/{len(books)}) {gid} 수집 오류 (시도 {attempt}/{MAX_RETRIES + 1}): {e}")
+                status = "ERROR"
 
-        rows.append({
-            "수집일": today,
-            "분야": category,
-            "도서명": title,
-            "goods_id": goods_id,
-            "판매지수": sales_index,
-            "상품링크": url,
-        })
-        time.sleep(0.4)
+            if attempt <= MAX_RETRIES:
+                time.sleep(REQUEST_DELAY_SEC * attempt)
 
-    return rows
+        # 끝까지 0이거나 실패한 경우 직전 날짜 값으로 방어
+        if sales_index == 0 and gid in prev_cache:
+            prev_val = prev_cache[gid].get("판매지수", 0)
+            try:
+                prev_val_int = int(prev_val)
+            except (ValueError, TypeError):
+                prev_val_int = 0
+            if prev_val_int > 0:
+                sales_index = prev_val_int
+                if not category:
+                    category = str(prev_cache[gid].get("분야", ""))
+                status = "FALLBACK_PREV"
+                print(f"[INFO] {gid} 판매지수 누락 방지 → 직전값({sales_index}) 유지")
+
+        rows.append(
+            {
+                "수집일자": today_str,
+                "goods_id": gid,
+                "도서명": title,
+                "분야": category,
+                "판매지수": sales_index,
+                "상태": status,
+                "링크": book["url"],
+            }
+        )
+        time.sleep(REQUEST_DELAY_SEC)
+
+    return pd.DataFrame(rows)
+
+
+def upload_csv_to_drive(service, local_path: str, folder_id: str, remote_name: str):
+    """생성된 CSV 파일을 Google Drive 'data' 폴더에 업로드 (동일 파일명 존재 시 업데이트)"""
+    query = (
+        f"'{folder_id}' in parents and name = '{remote_name}' and trashed = false"
+    )
+    res = (
+        service.files()
+        .list(
+            q=query,
+            fields="files(id)",
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        )
+        .execute()
+    )
+    files = res.get("files", [])
+    media = MediaFileUpload(local_path, mimetype="text/csv", resumable=True)
+
+    if files:
+        service.files().update(
+            fileId=files[0]["id"], media_body=media, supportsAllDrives=True
+        ).execute()
+        print(f"[INFO] 기존 파일 업데이트 완료: {remote_name}")
+    else:
+        meta = {"name": remote_name, "parents": [folder_id]}
+        service.files().create(
+            body=meta, media_body=media, fields="id", supportsAllDrives=True
+        ).execute()
+        print(f"[INFO] 신규 파일 업로드 완료: {remote_name}")
 
 
 def main():
-    date_tag = datetime.now().strftime("%Y%m%d")
+    today_str = datetime.now().strftime("%Y%m%d")
+    print(f"=== YES24 자동 수집 시작 ({today_str}) ===")
 
-    # 1. 베스트셀러 TOP 100 수집
-    top100_rows = []
-    for cat_name, cat_num in CATEGORIES.items():
-        print(f"[수집 중] {cat_name} 베스트셀러 TOP 100...")
-        top100_rows.extend(fetch_bestseller_top100(cat_name, cat_num))
+    service = get_drive_service()
+    data_folder_id = find_or_create_data_folder(service, PARENT_FOLDER_ID, DATA_FOLDER_NAME)
+    print(f"[INFO] data 폴더 ID: {data_folder_id}")
 
-    top100_df = pd.DataFrame(top100_rows)
-    top100_file = f"yes24_top100_{date_tag}.csv"
-    top100_df.to_csv(top100_file, index=False, encoding="utf-8-sig")
-    print(f"[완료] {top100_file} 저장 ({len(top100_df)}행)")
+    books = load_team_books_from_drive(service, BOOKLIST_FILE_ID)
+    print(f"[INFO] 추적 대상 도서 수(추적여부='O'): {len(books)}권")
 
-    # 2. 신간(새로나온 책) 별도 수집
-    new_rows = []
-    for cat_name, cat_num in CATEGORIES.items():
-        print(f"[수집 중] {cat_name} 최신 신간...")
-        new_rows.extend(fetch_new_books(cat_name, cat_num, limit=24))
+    prev_cache = load_latest_team_sales(service, data_folder_id)
+    team_df = collect_team_sales(books, prev_cache, today_str)
 
-    new_df = pd.DataFrame(new_rows)
-    new_file = f"yes24_new_{date_tag}.csv"
-    new_df.to_csv(new_file, index=False, encoding="utf-8-sig")
-    print(f"[완료] {new_file} 저장 ({len(new_df)}행)")
-
-    # 3. 우리 팀 도서 21종 판매지수 수집
-    print("[수집 중] 우리 팀 도서 21종 판매지수...")
-    team_rows = fetch_team_sales()
-    team_df = pd.DataFrame(team_rows)
-    team_file = f"yes24_team_sales_{date_tag}.csv"
-    team_df.to_csv(team_file, index=False, encoding="utf-8-sig")
-    print(f"[완료] {team_file} 저장 ({len(team_df)}행)")
+    out_name = f"yes24_team_sales_{today_str}.csv"
+    team_df.to_csv(out_name, index=False, encoding="utf-8-sig")
+    upload_csv_to_drive(service, out_name, data_folder_id, out_name)
+    print(f"=== 수집 및 업로드 완료: {DATA_FOLDER_NAME}/{out_name} ===")
 
 
 if __name__ == "__main__":
