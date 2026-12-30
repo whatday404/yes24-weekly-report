@@ -30,6 +30,9 @@ jobs:
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
         run: python yes24_auto_collector.py
 
+      - name: Run weekly news collector
+        run: python news_collector.py
+
       - name: Build HTML report
         run: python build_report.py
 
