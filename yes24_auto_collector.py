@@ -3,7 +3,7 @@ import os
 import re
 import time
 import json
-from datetime import datetime, timedelta
+from report_data import date_tag, now_kst
 from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -122,10 +122,10 @@ def load_team_books_from_drive(service, file_id: str) -> List[Dict[str, str]]:
         if title_hint.lower() == "nan":
             title_hint = ""
         books.append({"goods_id": goods_id, "url": link, "title_hint": title_hint})
-    return books
+    return list({b["goods_id"]: b for b in books}.values())
 
 
-def load_latest_team_sales(service, data_folder_id: str) -> Dict[str, Dict]:
+def load_latest_team_sales(service, data_folder_id: str, today_str: str) -> Dict[str, Dict]:
     """data 폴더에서 가장 최근 yes24_team_sales_*.csv 파일을 읽어 직전값 캐시로 반환"""
     query = (
         f"'{data_folder_id}' in parents and name contains 'yes24_team_sales_' "
@@ -137,13 +137,13 @@ def load_latest_team_sales(service, data_folder_id: str) -> Dict[str, Dict]:
             q=query,
             fields="files(id, name)",
             orderBy="name desc",
-            pageSize=1,
+            pageSize=100,
             supportsAllDrives=True,
             includeItemsFromAllDrives=True,
         )
         .execute()
     )
-    files = res.get("files", [])
+    files = [f for f in res.get("files", []) if re.fullmatch(r"yes24_team_sales_\d{8}\.csv", f["name"]) and f["name"] < f"yes24_team_sales_{today_str}.csv"]
     if not files:
         return {}
 
@@ -161,7 +161,7 @@ def load_latest_team_sales(service, data_folder_id: str) -> Dict[str, Dict]:
     cache = {}
     for _, r in prev_df.iterrows():
         gid = str(r.get("goods_id", "")).strip()
-        if gid:
+        if gid and str(r.get("상태", "OK")) == "OK":
             cache[gid] = r.to_dict()
     return cache
 
@@ -289,7 +289,7 @@ def upload_csv_to_drive(service, local_path: str, folder_id: str, remote_name: s
 
 
 def main():
-    today_str = datetime.now().strftime("%Y%m%d")
+    today_str = date_tag()
     print(f"=== YES24 자동 수집 시작 ({today_str}) ===")
 
     service = get_drive_service()
@@ -299,13 +299,14 @@ def main():
     books = load_team_books_from_drive(service, BOOKLIST_FILE_ID)
     print(f"[INFO] 추적 대상 도서 수(추적여부='O'): {len(books)}권")
 
-    prev_cache = load_latest_team_sales(service, data_folder_id)
+    if not books:
+        raise RuntimeError("추적 대상 도서가 없습니다. 기존 리포트를 유지합니다.")
+    prev_cache = load_latest_team_sales(service, data_folder_id, today_str)
     team_df = collect_team_sales(books, prev_cache, today_str)
 
     out_name = f"yes24_team_sales_{today_str}.csv"
     team_df.to_csv(out_name, index=False, encoding="utf-8-sig")
-    upload_csv_to_drive(service, out_name, data_folder_id, out_name)
-    print(f"=== 수집 및 업로드 완료: {DATA_FOLDER_NAME}/{out_name} ===")
+    print(f"=== 수집 완료: {out_name} ===")
 
 
 if __name__ == "__main__":
