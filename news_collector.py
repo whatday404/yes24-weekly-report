@@ -1,4 +1,7 @@
 import os
+import time
+from pathlib import Path
+from report_data import date_tag, now_kst
 import re
 import html
 import urllib.parse
@@ -62,14 +65,24 @@ def is_similar(a: str, b: str, threshold: float = 0.6) -> bool:
 def fetch_google_news_rss(query: str) -> List[Dict]:
     encoded_q = urllib.parse.quote(f"{query} when:{DAYS_BACK}d")
     url = f"https://news.google.com/rss/search?q={encoded_q}&hl=ko&gl=KR&ceid=KR:ko"
-    try:
-        resp = requests.get(url, headers=HEADERS, timeout=12)
-        resp.raise_for_status()
-    except Exception as e:
-        print(f"[WARN] RSS 요청 실패 ({query}): {e}")
-        return []
+    for attempt in range(3):
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=15)
+            resp.raise_for_status()
+            break
+        except requests.RequestException as exc:
+            print(f"[WARN] RSS 요청 실패 ({query}, {attempt+1}/3): {exc}")
+            if attempt == 2:
+                raise RuntimeError(f"뉴스 검색 누락: {query}") from exc
+            response = getattr(exc, 'response', None)
+            retry = response.headers.get('Retry-After', '') if response is not None else ''
+            if retry.isdigit() and int(retry) > 120:
+                raise RuntimeError('RSS 서버 요청 제한: 이번 수집 중단') from exc
+            time.sleep(max(10 * 2**attempt, int(retry) if retry.isdigit() else 0))
 
     soup = BeautifulSoup(resp.content, "xml")
+    if soup.find("rss") is None or soup.find("channel") is None:
+        raise RuntimeError(f"RSS 응답 형식 오류: {query}")
     items = soup.find_all("item")
     now_utc = datetime.now(timezone.utc)
     cutoff = now_utc - timedelta(days=DAYS_BACK)
@@ -104,9 +117,10 @@ def fetch_google_news_rss(query: str) -> List[Dict]:
             if pub_dt < cutoff:
                 continue
             pub_str = pub_dt.astimezone(timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
-        except Exception:
-            pub_str = datetime.now().strftime("%Y-%m-%d")
-            pub_dt = now_utc
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if pub_dt > now_utc + timedelta(minutes=5):
+            continue
 
         results.append({
             "title": title,
@@ -123,23 +137,27 @@ def collect_category_news(category: str, keywords: List[str]) -> List[Dict]:
     pool = []
     for kw in keywords:
         pool.extend(fetch_google_news_rss(kw))
+        time.sleep(2)
 
     # 반응/중요도 점수 계산 (중복 보도 빈도 + 최신성)
     deduped = []
     for item in pool:
         matched_cluster = None
         for existing in deduped:
-            if is_similar(item["title"], existing["title"]):
+            if item["link"] == existing["link"] or is_similar(item["title"], existing["title"]):
                 matched_cluster = existing
                 break
 
         if matched_cluster:
-            # 유사 기사가 여러 매체에서 나올수록 반응 점수 상승
-            matched_cluster["score"] += 2
+            # Count different named outlets, never repeated keyword hits.
+            if item["source"]:
+                matched_cluster["sources"].add(item["source"].casefold().strip())
+            matched_cluster["score"] = len(matched_cluster["sources"])
             if item["matched_keyword"] not in matched_cluster["keywords"]:
                 matched_cluster["keywords"].append(item["matched_keyword"])
         else:
-            item["score"] = 1
+            item["sources"] = {item["source"].casefold().strip()} if item["source"] else set()
+            item["score"] = len(item["sources"])
             item["keywords"] = [item["matched_keyword"]]
             deduped.append(item)
 
@@ -154,7 +172,7 @@ def collect_category_news(category: str, keywords: List[str]) -> List[Dict]:
             "제목": item["title"],
             "언론사": item["source"],
             "발행일": item["pub_date"],
-            "반응점수": item["score"],
+            "보도매체수": item["score"],
             "키워드": ", ".join(item["keywords"]),
             "링크": item["link"],
         })
@@ -162,19 +180,23 @@ def collect_category_news(category: str, keywords: List[str]) -> List[Dict]:
 
 
 def main():
-    today_str = datetime.now().strftime("%Y%m%d")
+    today_str = date_tag()
     print(f"=== 주간 핵심 뉴스 수집 시작 ({today_str}, 최근 {DAYS_BACK}일) ===")
 
     all_rows = []
     for category, keywords in CATEGORIES.items():
         rows = collect_category_news(category, keywords)
         print(f"[INFO] {category}: {len(rows)}건 선별 완료")
+        if not rows:
+            raise RuntimeError(f"뉴스 수집 결과 없음: {category}")
         all_rows.extend(rows)
 
     os.makedirs("data", exist_ok=True)
     out_path = os.path.join("data", f"weekly_news_{today_str}.csv")
     df = pd.DataFrame(all_rows)
-    df.to_csv(out_path, index=False, encoding="utf-8-sig")
+    tmp = Path(out_path).with_suffix('.tmp')
+    df.to_csv(tmp, index=False, encoding="utf-8-sig")
+    tmp.replace(out_path)
     print(f"=== 뉴스 저장 완료: {out_path} (총 {len(df)}건) ===")
 
 

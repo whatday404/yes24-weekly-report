@@ -1,6 +1,8 @@
 import os
 import json
-import glob
+from pathlib import Path
+from report_data import date_tag
+from yes24_auto_collector import find_or_create_data_folder, upload_csv_to_drive
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
@@ -18,45 +20,17 @@ def main():
     )
     service = build("drive", "v3", credentials=creds)
 
-    csv_files = glob.glob("**/*.csv", recursive=True)
-    target_files = [
-        f for f in csv_files
-        if "yes24_top100" in os.path.basename(f) or "yes24_team_sales" in os.path.basename(f)
-    ]
-
-    if not target_files:
-        print("업로드할 yes24 CSV 파일을 찾지 못했습니다.")
-        return
-
+    tag = date_tag()
+    target_files = [f"yes24_top100_{tag}.csv", f"yes24_team_sales_{tag}.csv"]
+    if any(not Path(f).is_file() for f in target_files):
+        raise RuntimeError("오늘 수집된 정상 CSV가 없습니다. 과거 파일을 다시 올리지 않습니다.")
+    # Preserve the existing root paths and the team cache's data/ path.
+    # Only today's snapshots are transferred; no historical re-upload.
     for file_path in target_files:
-        file_name = os.path.basename(file_path)
-        query = f"name='{file_name}' and '{folder_id}' in parents and trashed=false"
-        existing = service.files().list(
-            q=query,
-            fields="files(id, name)",
-            supportsAllDrives=True,
-            includeItemsFromAllDrives=True
-        ).execute().get("files", [])
-
-        media = MediaFileUpload(file_path, mimetype="text/csv", resumable=True)
-
-        if existing:
-            file_id = existing[0]["id"]
-            service.files().update(
-                fileId=file_id,
-                media_body=media,
-                supportsAllDrives=True
-            ).execute()
-            print(f"업데이트 완료: {file_name}")
-        else:
-            file_metadata = {"name": file_name, "parents": [folder_id]}
-            service.files().create(
-                body=file_metadata,
-                media_body=media,
-                fields="id",
-                supportsAllDrives=True
-            ).execute()
-            print(f"신규 업로드 완료: {file_name}")
+        upload_csv_to_drive(service, file_path, folder_id, Path(file_path).name)
+    data_folder_id = find_or_create_data_folder(service, folder_id)
+    team_file = target_files[1]
+    upload_csv_to_drive(service, team_file, data_folder_id, team_file)
 
 if __name__ == "__main__":
     main()

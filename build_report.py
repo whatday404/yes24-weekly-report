@@ -10,6 +10,7 @@ import os
 import re
 from collections import Counter
 from datetime import datetime
+from report_data import now_kst, date_tag, valid_market, CATEGORIES
 import pandas as pd
 
 
@@ -54,20 +55,26 @@ def extract_cross_keyword(it_rows: list, econ_rows: list):
         "AI", "클로드", "챗GPT", "제미나이", "트렌드", "바이브", "에이전트",
         "주식", "투자", "ETF", "코인", "경제", "부동산", "마케팅", "엑셀", "프롬프트"
     ]
-    it_text = " ".join(str(r.get("도서명", "")) for r in it_rows)
-    econ_text = " ".join(str(r.get("도서명", "")) for r in econ_rows)
+    def count(rows, kw):
+        # Count books, not occurrences, and avoid matching AI inside unrelated Latin words.
+        pattern = r"(?<![A-Za-z])" + re.escape(kw) + r"(?![A-Za-z])" if kw.isascii() else re.escape(kw)
+        return sum(bool(re.search(pattern, str(r.get("도서명", "")), re.I)) for r in rows)
 
     best_kw = "AI"
     best_score = -1
     for kw in candidates:
-        c_it = it_text.lower().count(kw.lower())
-        c_econ = econ_text.lower().count(kw.lower())
+        c_it = count(it_rows, kw)
+        c_econ = count(econ_rows, kw)
+        if not c_it or not c_econ:
+            continue
         score = min(c_it, c_econ) * 5 + (c_it + c_econ)
         if score > best_score:
             best_score = score
             best_kw = kw
-    it_cnt = it_text.lower().count(best_kw.lower())
-    econ_cnt = econ_text.lower().count(best_kw.lower())
+    if best_score < 0:
+        return "", 0, 0
+    it_cnt = count(it_rows, best_kw)
+    econ_cnt = count(econ_rows, best_kw)
     return best_kw, it_cnt, econ_cnt
 
 
@@ -80,7 +87,7 @@ def curate_market_rows(rows_cur: list, rows_prev: list, latest_ym: tuple):
         y, m = parse_pub_date(pub_str)
         if y == 0:
             return False
-        return (cur_y * 12 + cur_m) - (y * 12 + m) <= months
+        return 0 <= (cur_y * 12 + cur_m) - (y * 12 + m) <= months
 
     curated = []
     for r in rows_cur:
@@ -98,7 +105,7 @@ def curate_market_rows(rows_cur: list, rows_prev: list, latest_ym: tuple):
             if not prev:
                 diff_type = "new"
                 diff_label = "NEW"
-                memos.append("전주 대비 신규 진입")
+                memos.append("직전 정상 수집 대비 신규 진입")
             else:
                 prev_rank = int(prev["순위"]) if str(prev.get("순위", "")).isdigit() else 999
                 diff_val = prev_rank - rank
@@ -114,7 +121,7 @@ def curate_market_rows(rows_cur: list, rows_prev: list, latest_ym: tuple):
                     diff_label = f"▼ {abs(diff_val)}"
 
         if rank == 1:
-            memos.append("분야 1위 수성")
+            memos.append("분야 1위")
         elif rank <= 10:
             memos.append("TOP 10 최상위권")
 
@@ -147,24 +154,37 @@ def pick_new_books(rows_cur: list, limit: int = 6):
     return sorted_by_date[:limit]
 
 
-def build_html():
-    top100_by_date = load_all_csvs("yes24_top100_*.csv")
+def build_html(require_today=False):
+    raw_top100 = load_all_csvs("yes24_top100_*.csv")
+    top100_by_date = {d: rows for d, rows in raw_top100.items() if valid_market(rows, d)}
+    incomplete_dates = sorted(set(raw_top100) - set(top100_by_date))
     team_by_date = load_all_csvs("yes24_team_sales_*.csv")
     news_by_date = load_all_csvs("data/weekly_news_*.csv")
     if not news_by_date:
         news_by_date = load_all_csvs("weekly_news_*.csv")
 
-    all_dates = sorted(set(list(top100_by_date.keys()) + list(team_by_date.keys())))
+    # Only verified complete ranking snapshots are used for rankings and comparisons.
+    all_dates = sorted(top100_by_date)
+    team_by_date = {d: rows for d, rows in team_by_date.items() if rows}
+    news_by_date = {d: rows for d, rows in news_by_date.items() if rows}
     if not all_dates:
-        print("수집된 CSV 파일이 없습니다. yes24_auto_collector.py를 먼저 실행하세요.")
-        return
-
+        raise RuntimeError("정상 TOP100 데이터가 없습니다. 기존 리포트를 유지합니다.")
+    if require_today:
+        today = date_tag()
+        if today not in top100_by_date or today not in team_by_date or today not in news_by_date:
+            raise RuntimeError("오늘의 시장·팀·뉴스 중 일부 자료가 없습니다. 발행하지 않습니다.")
+        if set(r.get("카테고리") for r in news_by_date[today]) != {"AI·테크 & 업무 자동화", "직장인·커리어 & 조직 문화", "거시경제 & 소비·재테크", "마케팅·브랜딩 & 뉴미디어"}:
+            raise RuntimeError("뉴스 카테고리 누락")
+        if any("보도매체수" not in r for r in news_by_date[today]):
+            raise RuntimeError("오늘 뉴스가 기존 방식으로 생성되었습니다. 새 수집을 확인하세요.")
+        if not any(r.get("상태") == "OK" for r in team_by_date[today]):
+            raise RuntimeError("우리 팀 판매지수 확인 실패")
     latest_date = all_dates[-1]
-    updated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
-    latest_ym = (int(latest_date[:4]), int(latest_date[4:6])) if len(latest_date) >= 6 else (2026, 12)
+    updated_at = now_kst().strftime("%Y-%m-%d %H:%M KST")
 
     weekly_payload = {}
     for i, d in enumerate(all_dates):
+        latest_ym = (int(d[:4]), int(d[4:6]))
         prev_d = all_dates[i - 1] if i >= 1 else None
         rows_cur = top100_by_date.get(d, [])
         rows_prev = top100_by_date.get(prev_d, []) if prev_d else []
@@ -184,7 +204,7 @@ def build_html():
         weekly_payload[d] = {
             "label": format_date_label(d) + (" (최신)" if d == latest_date else ""),
             "crossKeyword": kw,
-            "crossDesc": f"IT·모바일({it_cnt}종) ↔ 경제·경영({econ_cnt}종) 교차 핵심 키워드: 「{kw}」",
+            "crossDesc": f"IT·모바일({it_cnt}종) ↔ 경제·경영({econ_cnt}종) 교차 핵심 키워드: 「{kw}」" if kw else "두 분야 공통 키워드 없음",
             "curated": {
                 "IT·모바일": curate_market_rows(it_cur, it_prev, latest_ym),
                 "경제·경영": curate_market_rows(econ_cur, econ_prev, latest_ym),
@@ -242,21 +262,30 @@ def build_html():
                     "id": gid,
                     "category": str(r.get("분야", "")),
                     "title": str(r.get("도서명", "")),
-                    "url": str(r.get("상품링크", "")),
-                    "history": {},
+                    "url": str(r.get("상품링크") or r.get("링크") or ""),
+                    "history": {}, "statuses": {},
                 }
+            # Accept legacy and new schema; do not silently treat missing/fallback values as fresh.
+            info = team_map[gid]
+            info["url"] = str(r.get("상품링크") or r.get("링크") or info["url"])
+            info["title"] = str(r.get("도서명") or info["title"])
+            status = str(r.get("상태") or "LEGACY")
             val = r.get("판매지수", "")
             try:
                 sales_num = int(float(val)) if str(val).strip() != "" else None
             except Exception:
                 sales_num = None
+            if sales_num is None or sales_num <= 0 or status not in ("OK", "LEGACY"):
+                sales_num = None
             team_map[gid]["history"][d] = sales_num
+            team_map[gid]["statuses"][d] = status if sales_num is not None or status == "FALLBACK_PREV" else "MISSING"
 
     team_list = []
     for gid, info in team_map.items():
         hist_vals = [info["history"].get(d) for d in team_dates]
         latest_val = hist_vals[-1] if hist_vals else None
         prev_val = hist_vals[-2] if len(hist_vals) >= 2 else None
+        statuses = [info["statuses"].get(d, "MISSING") for d in team_dates]
         diff_num = (latest_val - prev_val) if (latest_val is not None and prev_val is not None) else None
         team_list.append({
             "id": gid,
@@ -266,6 +295,7 @@ def build_html():
             "history": hist_vals,
             "latest": latest_val,
             "prev": prev_val,
+            "statuses": statuses,
             "diff": diff_num,
         })
     team_list.sort(key=lambda x: (x["latest"] is not None, x["latest"] or 0), reverse=True)
@@ -275,7 +305,10 @@ def build_html():
     payload = {
         "updatedAt": updated_at,
         "allDates": all_dates,
-        "dateLabels": {d: format_date_label(d) for d in all_dates},
+        "dateLabels": {d: format_date_label(d) for d in sorted(set(all_dates + team_dates + news_dates))},
+        "incompleteDates": incomplete_dates,
+        "latestTeamDate": team_dates[-1] if team_dates else None,
+        "latestNewsDate": news_dates[-1] if news_dates else None,
         "latestDate": latest_date,
         "weeklyData": weekly_payload,
         "rankLookup": rank_lookup,
@@ -286,7 +319,7 @@ def build_html():
         "newsDates": news_dates,
         "newsByDate": news_by_date,
     }
-    json_str = json.dumps(payload, ensure_ascii=False)
+    json_str = json.dumps(payload, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e").replace("&", r"\u0026")
 
     html = f"""<!DOCTYPE html>
 <html lang="ko">
@@ -406,12 +439,13 @@ def build_html():
         <select id="weekSelect" class="week-select" onchange="changeWeek(this.value)"></select>
         <button class="tab-btn active" onclick="setCategory('IT·모바일', this)">IT·모바일</button>
         <button class="tab-btn" onclick="setCategory('경제·경영', this)">경제·경영</button>
-        <button class="tab-btn team-tab" onclick="setCategory('우리 팀', this)">우리 팀 (21종)</button>
+        <button class="tab-btn team-tab" onclick="setCategory('우리 팀', this)">우리 팀</button>
         <button class="tab-btn news-tab" onclick="setCategory('주간 뉴스', this)">주간 핵심 뉴스</button>
         <input type="text" id="searchInput" class="search-input" placeholder="도서명, 뉴스, 키워드..." oninput="render()" />
       </div>
     </header>
 
+    <div class="subtitle" id="dataQuality" style="margin-bottom:12px;color:#92400e;"></div>
     <div class="cross-banner" id="crossBanner">
       <div>
         <div class="cross-title">IT × 경제경영 교차 키워드 알림</div>
@@ -440,7 +474,7 @@ def build_html():
 
       <div class="card" style="margin-top:20px;">
         <div class="card-header">
-          <div class="card-title" id="bestCardTitle">눈여겨볼 베스트셀러 핵심 요약 (최근 3주 비교)</div>
+          <div class="card-title" id="bestCardTitle">눈여겨볼 베스트셀러 핵심 요약 (최근 3회 정상 수집 비교)</div>
           <div class="card-note">TOP 10 · 급상승(▲5↑) · 신규 진입(NEW) · 최신 신간 강세 도서 자동 선별</div>
         </div>
         <div class="table-wrap">
@@ -507,7 +541,7 @@ def build_html():
 
       <div class="card">
         <div class="card-header">
-          <div class="card-title">우리 팀 도서 YES24 판매지수 (전체 21종)</div>
+          <div class="card-title">우리 팀 도서 YES24 판매지수</div>
           <div class="card-note">개별 상품 페이지 실데이터 자동 수집</div>
         </div>
         <div class="table-wrap">
@@ -520,7 +554,7 @@ def build_html():
                 <th style="text-align:center;" id="tCol1">-</th>
                 <th style="text-align:center;" id="tCol2">-</th>
                 <th style="text-align:center;" id="tCol3">최신</th>
-                <th style="text-align:center;">전주 대비</th>
+                <th style="text-align:center;">직전 수집 대비</th>
                 <th style="text-align:center;">최근 추이</th>
               </tr>
             </thead>
@@ -535,7 +569,7 @@ def build_html():
         <div class="card-header" style="margin-bottom:0;">
           <div>
             <div class="card-title">주간 핵심 뉴스 브리핑 (최근 7일 · 카테고리별 TOP 5)</div>
-            <div class="card-note" id="newsDateNote">출판시장 제외 4개 핵심 카테고리 · 홍보성/단신 제거 · 보도 빈도(반응점수) 우선 선별</div>
+            <div class="card-note" id="newsDateNote">출판시장 제외 4개 핵심 카테고리 · 홍보성/단신 제거 · 유사 보도 매체 수 우선 선별</div>
           </div>
         </div>
       </div>
@@ -550,6 +584,9 @@ def build_html():
   <script>
     const DATA = {json_str};
     document.getElementById("updatedAt").textContent = DATA.updatedAt;
+    const dateLabel = d => DATA.dateLabels[d] || "없음";
+    document.getElementById("dataQuality").textContent = `시장: ${{dateLabel(DATA.latestDate)}} · 우리 팀: ${{dateLabel(DATA.latestTeamDate)}} · 뉴스: ${{dateLabel(DATA.latestNewsDate)}}` +
+      (DATA.incompleteDates.length ? ` · 불완전 시장 데이터 제외: ${{DATA.incompleteDates.join(", ")}}` : "");
 
     let currentWeek = DATA.latestDate;
     let currentCategory = "IT·모바일";
@@ -560,16 +597,27 @@ def build_html():
     let selectedTeamIds = new Set(DATA.teamBooks.filter(b => b.latest !== null).slice(0, 5).map(b => b.id));
 
     const weekSelect = document.getElementById("weekSelect");
-    [...DATA.allDates].reverse().forEach(d => {{
-      const opt = document.createElement("option");
-      opt.value = d;
-      opt.textContent = DATA.weeklyData[d].label;
-      weekSelect.appendChild(opt);
-    }});
+    function resetDateSelect() {{
+      const dates = currentCategory === "주간 뉴스" ? DATA.newsDates : DATA.allDates;
+      weekSelect.replaceChildren();
+      [...dates].reverse().forEach(d => {{
+        const opt = document.createElement("option");
+        opt.value = d;
+        opt.textContent = dateLabel(d) + (d === dates.at(-1) ? " (최신)" : "");
+        weekSelect.appendChild(opt);
+      }});
+      weekSelect.disabled = currentCategory === "우리 팀" || !dates.length;
+      weekSelect.style.display = currentCategory === "우리 팀" ? "none" : "";
+      currentWeek = dates.includes(currentWeek) ? currentWeek : dates.at(-1);
+      weekSelect.value = currentWeek || "";
+    }}
+    resetDateSelect();
 
     function changeWeek(d) {{ currentWeek = d; render(); }}
     function setCategory(cat, btn) {{
       currentCategory = cat;
+      currentWeek = cat === "주간 뉴스" ? DATA.latestNewsDate : DATA.latestDate;
+      resetDateSelect();
       document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
       btn.classList.add("active");
       render();
@@ -587,10 +635,17 @@ def build_html():
       selectedTeamIds = new Set(DATA.teamBooks.filter(b => b.latest !== null).slice(0, 5).map(b => b.id));
       renderTeam();
     }}
+    function esc(v) {{
+      return String(v ?? "").replace(/[&<>"']/g, ch => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[ch]));
+    }}
+    function safeLink(v) {{
+      try {{ const url = new URL(String(v)); return url.protocol === "https:" || url.protocol === "http:" ? esc(url.href) : "#"; }}
+      catch {{ return "#"; }}
+    }}
     function fmtNum(v) {{
       if (v === null || v === undefined || v === "") return "-";
       const n = Number(v);
-      return isNaN(n) ? v : n.toLocaleString();
+      return isNaN(n) ? esc(v) : n.toLocaleString();
     }}
     function buildSparklineSVG(history) {{
       const nums = (history || []).filter(v => v !== null && v !== undefined);
@@ -615,14 +670,13 @@ def build_html():
         return;
       }}
 
-      let targetDate = newsDates[newsDates.length - 1];
-      const candidates = newsDates.filter(d => d <= currentWeek);
-      if (candidates.length) targetDate = candidates[candidates.length - 1];
+      const targetDate = newsDates.includes(currentWeek) ? currentWeek : newsDates.at(-1);
 
       const rows = (DATA.newsByDate[targetDate] || []).filter(r =>
         !q || `${{r["카테고리"]}} ${{r["제목"]}} ${{r["언론사"]}} ${{r["키워드"]}}`.toLowerCase().includes(q)
       );
-      noteEl.textContent = `기준일: ${{DATA.dateLabels[targetDate] || targetDate}} · 총 ${{rows.length}}건 선별됨 (홍보성/단신 제외 · 반응점수 순)`;
+      const legacyNews = (DATA.newsByDate[targetDate] || []).some(r => r["보도매체수"] === undefined);
+      noteEl.textContent = `기준일: ${{dateLabel(targetDate)}} · 총 ${{rows.length}}건 선별됨` + (legacyNews ? " · 기존 자료: 검색 누락·점수 중복 가능" : " · 홍보성/단신 제외 · 유사 보도 매체 수 순");
 
       if (!rows.length) {{
         gridEl.innerHTML = `<div class="card empty-msg" style="grid-column:1/-1;">검색 조건에 맞는 뉴스가 없습니다.</div>`;
@@ -639,20 +693,20 @@ def build_html():
       gridEl.innerHTML = Object.entries(grouped).map(([cat, items]) => `
         <div class="news-cat-card">
           <div class="news-cat-header">
-            <div class="news-cat-title">${{cat}}</div>
+            <div class="news-cat-title">${{esc(cat)}}</div>
             <span class="tag">${{items.length}}건</span>
           </div>
           ${{items.map((item, idx) => `
             <div class="news-item">
-              <div class="news-rank">${{item["순위"] || (idx + 1)}}</div>
+              <div class="news-rank">${{esc(item["순위"] || (idx + 1))}}</div>
               <div class="news-body">
-                <a class="news-title" href="${{item["링크"]}}" target="_blank" rel="noopener">${{item["제목"]}}</a>
+                <a class="news-title" href="${{safeLink(item["링크"])}}" target="_blank" rel="noopener">${{esc(item["제목"])}}</a>
                 <div class="news-meta">
-                  <span>${{item["언론사"] || "뉴스"}}</span>
+                  <span>${{esc(item["언론사"] || "뉴스")}}</span>
                   <span>·</span>
-                  <span>${{item["발행일"] || "-"}}</span>
-                  <span class="news-score">반응 ${{item["반응점수"] || 1}}</span>
-                  ${{item["키워드"] ? `<span class="news-kw">${{item["키워드"]}}</span>` : ""}}
+                  <span>${{esc(item["발행일"] || "-")}}</span>
+                  <span class="news-score">${{item["보도매체수"] !== undefined ? `매체 ${{esc(item["보도매체수"])}}곳` : `기존 점수 ${{esc(item["반응점수"] ?? "-")}} (중복 가능)`}}</span>
+                  ${{item["키워드"] ? `<span class="news-kw">${{esc(item["키워드"])}}</span>` : ""}}
                 </div>
               </div>
             </div>
@@ -673,7 +727,7 @@ def build_html():
       document.getElementById("kpiLeaderTitle").textContent = leader ? leader.title : "-";
       document.getElementById("kpiAvg").textContent = fmtNum(avg);
       document.getElementById("kpiWeeks").textContent = `${{DATA.teamDates.length}}회차`;
-      document.getElementById("kpiLatest").textContent = `최신: ${{DATA.dateLabels[DATA.latestDate] || "-"}}`;
+      document.getElementById("kpiLatest").textContent = `최신: ${{dateLabel(DATA.latestTeamDate)}}`;
 
       const tDates = DATA.teamDates;
       const last3 = [tDates[tDates.length-3]||null, tDates[tDates.length-2]||null, tDates[tDates.length-1]||null];
@@ -682,7 +736,7 @@ def build_html():
       document.getElementById("tCol3").textContent = last3[2] ? DATA.dateLabels[last3[2]] + " (최신)" : "최신";
 
       const q = document.getElementById("searchInput").value.trim().toLowerCase();
-      const filtered = all.filter(b => !q || `${{b.category}} ${{b.title}}`.toLowerCase().includes(q));
+      const filtered = all.filter(b => !q || `${{esc(b.category)}} ${{esc(b.title)}}`.toLowerCase().includes(q));
       document.getElementById("teamTableBody").innerHTML = filtered.length ? filtered.map(b => {{
         const catClass = b.category === "IT·모바일" ? "cat-it" : b.category === "경제·경영" ? "cat-econ" : "cat-etc";
         const isChecked = selectedTeamIds.has(b.id);
@@ -690,6 +744,7 @@ def build_html():
         const v1 = hLen >= 3 ? b.history[hLen-3] : null;
         const v2 = hLen >= 2 ? b.history[hLen-2] : null;
         const v3 = hLen >= 1 ? b.history[hLen-1] : null;
+        const showValue = (value, status) => status === "FALLBACK_PREV" ? "미확인 (직전값 참조)" : fmtNum(value);
         let diffHtml = `<span class="diff-badge diff-same">-</span>`;
         if (b.diff !== null) {{
           if (b.diff > 0) diffHtml = `<span class="diff-badge diff-up">▲ ${{fmtNum(b.diff)}}</span>`;
@@ -698,12 +753,12 @@ def build_html():
         }}
         return `
           <tr class="${{isChecked ? 'selected-row' : ''}}">
-            <td style="text-align:center;"><input type="checkbox" ${{isChecked ? 'checked' : ''}} onchange="toggleTeamBook('${{b.id}}')" style="cursor:pointer; accent-color:#7e22ce;" /></td>
-            <td><span class="cat-badge ${{catClass}}">${{b.category}}</span></td>
-            <td><a class="book-title" href="${{b.url}}" target="_blank">${{b.title}}</a></td>
-            <td style="text-align:center; color:#6b7280; font-size:12px;">${{fmtNum(v1)}}</td>
-            <td style="text-align:center; color:#6b7280; font-size:12px;">${{fmtNum(v2)}}</td>
-            <td style="text-align:center; font-weight:700; background:#faf5ff;">${{fmtNum(v3)}}</td>
+            <td style="text-align:center;"><input type="checkbox" ${{isChecked ? 'checked' : ''}} data-id="${{esc(b.id)}}" onchange="toggleTeamBook(this.dataset.id)" style="cursor:pointer; accent-color:#7e22ce;" /></td>
+            <td><span class="cat-badge ${{catClass}}">${{esc(b.category)}}</span></td>
+            <td><a class="book-title" href="${{safeLink(b.url)}}" target="_blank" rel="noopener noreferrer">${{esc(b.title)}}</a></td>
+            <td style="text-align:center; color:#6b7280; font-size:12px;">${{showValue(v1,b.statuses[hLen-3])}}</td>
+            <td style="text-align:center; color:#6b7280; font-size:12px;">${{showValue(v2,b.statuses[hLen-2])}}</td>
+            <td style="text-align:center; font-weight:700; background:#faf5ff;">${{showValue(v3,b.statuses[hLen-1])}}</td>
             <td style="text-align:center;">${{diffHtml}}</td>
             <td class="spark-cell">${{buildSparklineSVG(b.history)}}</td>
           </tr>`;
@@ -744,12 +799,13 @@ def build_html():
       document.getElementById("crossDesc").textContent = w.crossDesc;
       const crossBtn = document.getElementById("crossBtn");
       crossBtn.textContent = `${{w.crossKeyword}} 관련 도서 모아보기`;
+      crossBtn.disabled = !w.crossKeyword;
       crossBtn.onclick = () => filterByKeyword(w.crossKeyword);
 
       document.getElementById("trendChartTitle").textContent = `${{currentCategory}} 핵심 도서 순위 누적 추이`;
       document.getElementById("pubChartTitle").textContent = `${{currentCategory}} TOP 100 출판사별 점유 수`;
       document.getElementById("pubChartNote").textContent = w.label;
-      document.getElementById("bestCardTitle").textContent = `${{currentCategory}} 눈여겨볼 베스트셀러 핵심 요약 (최근 3주 비교)`;
+      document.getElementById("bestCardTitle").textContent = `${{currentCategory}} 눈여겨볼 베스트셀러 핵심 요약 (최근 3회 정상 수집 비교)`;
       document.getElementById("newCardTitle").textContent = `${{currentCategory}} 눈에 띄는 최신 신간 (${{w.label}})`;
 
       const trendInfo = DATA.trendData[currentCategory];
@@ -789,13 +845,13 @@ def build_html():
       document.getElementById("colW3").textContent = DATA.dateLabels[d3] + " (선택)";
 
       const rows = (w.curated[currentCategory] || []).filter(r =>
-        !q || `${{r["도서명"]}} ${{r["저자"]}} ${{r["출판사"]}} ${{r.memo}}`.toLowerCase().includes(q)
+        !q || `${{esc(r["도서명"])}} ${{esc(r["저자"])}} ${{esc(r["출판사"])}} ${{esc(r.memo)}}`.toLowerCase().includes(q)
       );
       const fmtRank = (d, url) => {{
         if (!d) return `<span style="color:#9ca3af;">-</span>`;
         const info = (DATA.rankLookup[d] && DATA.rankLookup[d][currentCategory] && DATA.rankLookup[d][currentCategory][url]);
         if (!info || !info.rank) return `<span style="color:#9ca3af;">-</span>`;
-        return `<strong>${{info.rank}}위</strong>`;
+        return `<strong>${{esc(info.rank)}}위</strong>`;
       }};
 
       document.getElementById("bestTableBody").innerHTML = rows.length ? rows.map(r => {{
@@ -806,29 +862,29 @@ def build_html():
           <tr>
             <td><span class="cat-badge ${{catClass}}">${{currentCategory}}</span></td>
             <td>
-              <a class="book-title" href="${{url}}" target="_blank">${{r["도서명"]}}</a>
-              <div class="book-meta">${{r["저자"]}} | ${{r["출판사"]}} · ${{r["출간일"]}}</div>
+              <a class="book-title" href="${{safeLink(url)}}" target="_blank" rel="noopener noreferrer">${{esc(r["도서명"])}}</a>
+              <div class="book-meta">${{esc(r["저자"])}} | ${{esc(r["출판사"])}} · ${{esc(r["출간일"])}}</div>
             </td>
             <td style="text-align:center; font-size:12px;">${{fmtRank(d1, url)}}</td>
             <td style="text-align:center; font-size:12px;">${{fmtRank(d2, url)}}</td>
-            <td style="text-align:center; font-size:12px; background:#f9fafb;"><strong>${{r["순위"]}}위</strong></td>
-            <td style="text-align:center;"><span class="diff-badge ${{diffClass}}">${{r.diff_label}}</span></td>
-            <td class="memo-text">${{r.memo}}</td>
+            <td style="text-align:center; font-size:12px; background:#f9fafb;"><strong>${{esc(r["순위"])}}위</strong></td>
+            <td style="text-align:center;"><span class="diff-badge ${{diffClass}}">${{esc(r.diff_label)}}</span></td>
+            <td class="memo-text">${{esc(r.memo)}}</td>
           </tr>`;
       }}).join("") : `<tr><td colspan="7" class="empty-msg">조건에 맞는 핵심 도서가 없습니다.</td></tr>`;
 
       const nbooks = (w.newBooks[currentCategory] || []).filter(n =>
-        !q || `${{n["도서명"]}} ${{n["저자"]}} ${{n["출판사"]}}`.toLowerCase().includes(q)
+        !q || `${{esc(n["도서명"])}} ${{esc(n["저자"])}} ${{esc(n["출판사"])}}`.toLowerCase().includes(q)
       );
       const catClass = currentCategory === "IT·모바일" ? "cat-it" : "cat-econ";
       document.getElementById("newBooksGrid").innerHTML = nbooks.length ? nbooks.map(n => `
         <div class="new-card">
           <div>
             <span class="cat-badge ${{catClass}}">${{currentCategory}}</span>
-            <span class="tag">${{n["출간일"] || "신간"}}</span>
-            <span class="tag">현재 ${{n["순위"]}}위</span>
-            <h3><a class="book-title" href="${{n["상품링크"]}}" target="_blank">${{n["도서명"]}}</a></h3>
-            <div class="book-meta">${{n["저자"]}} | ${{n["출판사"]}} | ${{n["판매가"] ? n["판매가"] + "원" : "-"}}</div>
+            <span class="tag">${{esc(n["출간일"] || "신간")}}</span>
+            <span class="tag">현재 ${{esc(n["순위"])}}위</span>
+            <h3><a class="book-title" href="${{safeLink(n["상품링크"])}}" target="_blank" rel="noopener noreferrer">${{esc(n["도서명"])}}</a></h3>
+            <div class="book-meta">${{esc(n["저자"])}} | ${{esc(n["출판사"])}} | ${{esc(n["판매가"] ? n["판매가"] + "원" : "-")}}</div>
           </div>
         </div>
       `).join("") : `<div class="empty-msg">조건에 맞는 최신 신간이 없습니다.</div>`;
@@ -845,4 +901,7 @@ def build_html():
 
 
 if __name__ == "__main__":
-    build_html()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--require-today", action="store_true")
+    build_html(parser.parse_args().require_today)
