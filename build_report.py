@@ -112,7 +112,7 @@ def curate_market_rows(rows_cur: list, rows_prev: list, latest_ym: tuple):
                 if diff_val >= 5:
                     diff_type = "up"
                     diff_label = f"▲ {diff_val}"
-                    memos.append(f"급상승 (+{diff_val}계단)")
+                    memos.append(f"🔥 급상승 (+{diff_val}계단)")
                 elif diff_val > 0:
                     diff_type = "up"
                     diff_label = f"▲ {diff_val}"
@@ -136,6 +136,8 @@ def curate_market_rows(rows_cur: list, rows_prev: list, latest_ym: tuple):
         )
         if keep:
             item = dict(r)
+            cur, old = sales(r), sales(prev or {})
+            item["salesChange"] = f"{cur-old:+,}" if None not in (cur, old) else "-"
             item["diff_label"] = diff_label
             item["diff_type"] = diff_type
             item["memo"] = " · ".join(memos) if memos else "주목 도서"
@@ -144,14 +146,59 @@ def curate_market_rows(rows_cur: list, rows_prev: list, latest_ym: tuple):
     return curated[:18]
 
 
-def pick_new_books(rows_cur: list, limit: int = 6):
-    """TOP 100 중 출간일이 가장 최근인 신간 상위 6종"""
-    sorted_by_date = sorted(
-        rows_cur,
-        key=lambda r: (parse_pub_date(r.get("출간일", "")), -int(r["순위"]) if str(r.get("순위", "")).isdigit() else -999),
-        reverse=True,
-    )
-    return sorted_by_date[:limit]
+def sales(row):
+    value = str(row.get("판매지수", "")).replace(",", "").strip()
+    return int(value) if value.isdigit() else None
+
+
+def pick_new_books(rows, previous, ym, limit=6):
+    old = {r["상품링크"]: r for r in previous}
+    recent, upcoming = [], []
+    for row in rows:
+        y, m = parse_pub_date(row.get("출간일"))
+        if not 1 <= m <= 12:
+            continue
+        age = (ym[0] - y) * 12 + ym[1] - m
+        if age > 1:
+            continue
+        prior = old.get(row["상품링크"], {})
+        gain = int(prior.get("순위", row["순위"])) - int(row["순위"])
+        cur, prev = sales(row), sales(prior)
+        delta = cur - prev if None not in (cur, prev) else None
+        item = dict(row, upcoming=age < 0, gain=gain, delta=delta)
+        (upcoming if age < 0 else recent).append(item)
+    recent.sort(key=lambda r: int(r["순위"]))
+    upcoming.sort(key=lambda r: int(r["순위"]))
+    # Reserve two places for the strongest rank and index gains.
+    picks = recent[:max(0, limit - 3)]
+    for key in ("gain", "delta"):
+        candidates = [r for r in recent if r not in picks and (r[key] or 0) > 0]
+        if candidates:
+            picks.append(max(candidates, key=lambda r: r[key]))
+    picks.extend(r for r in recent if r not in picks)
+    return picks[:max(0, limit - bool(upcoming))] + upcoming[:1]
+
+
+def team_signal(values):
+    if len(values) >= 4 and None not in values[-4:] and all(a > b for a, b in zip(values[-4:], values[-3:])):
+        return "▼ 3회 연속 하락"
+    if len(values) >= 3 and None not in values[-3:] and values[-3] < values[-2] < values[-1]:
+        return "▲ 2회 연속 상승"
+    return ""
+
+
+def team_rank(gid, category, lookup):
+    if not gid.isdigit():
+        return "순위 미확인"
+    for cat, books in lookup.items():
+        for url, info in books.items():
+            if url.rstrip("/").split("/")[-1] == gid and gid.isdigit():
+                return f'{cat} {info["rank"]}위'
+    if not lookup:
+        return "순위 미확인"
+    if any(cat.replace("·", "") in category.replace(" ", "").replace("·", "") for cat in lookup):
+        return "TOP 100 밖"
+    return "분야 미수집" if category else "분야 미확인"
 
 
 def build_html(require_today=False):
@@ -199,7 +246,10 @@ def build_html(require_today=False):
         pub_counts = {}
         for cat, crows in [("IT·모바일", it_cur), ("경제·경영", econ_cur)]:
             cnt = Counter(str(r.get("출판사", "")).strip() for r in crows if r.get("출판사"))
-            pub_counts[cat] = [{"pub": k, "count": v} for k, v in cnt.most_common(10)]
+            pub_counts[cat] = []
+            for pub, count in cnt.most_common(10):
+                values = [sales(r) for r in crows if str(r.get("출판사", "")).strip() == pub]
+                pub_counts[cat].append({"pub": pub, "count": count, "total": sum(values) if None not in values else None})
 
         weekly_payload[d] = {
             "label": format_date_label(d) + (" (최신)" if d == latest_date else ""),
@@ -210,8 +260,8 @@ def build_html(require_today=False):
                 "경제·경영": curate_market_rows(econ_cur, econ_prev, latest_ym),
             },
             "newBooks": {
-                "IT·모바일": pick_new_books(it_cur, 6),
-                "경제·경영": pick_new_books(econ_cur, 6),
+                "IT·모바일": pick_new_books(it_cur, it_prev, latest_ym),
+                "경제·경영": pick_new_books(econ_cur, econ_prev, latest_ym),
             },
             "pubCounts": pub_counts,
             "allTop100": {
@@ -267,6 +317,7 @@ def build_html(require_today=False):
                 }
             # Accept legacy and new schema; do not silently treat missing/fallback values as fresh.
             info = team_map[gid]
+            info["category"] = str(r.get("분야") or info["category"])
             info["url"] = str(r.get("상품링크") or r.get("링크") or info["url"])
             info["title"] = str(r.get("도서명") or info["title"])
             status = str(r.get("상태") or "LEGACY")
@@ -297,6 +348,8 @@ def build_html(require_today=False):
             "prev": prev_val,
             "statuses": statuses,
             "diff": diff_num,
+            "signal": team_signal(hist_vals),
+            "rankLabel": team_rank(gid, info["category"], rank_lookup.get(team_dates[-1], {})),
         })
     team_list.sort(key=lambda x: (x["latest"] is not None, x["latest"] or 0), reverse=True)
 
@@ -475,7 +528,7 @@ def build_html(require_today=False):
       <div class="card" style="margin-top:20px;">
         <div class="card-header">
           <div class="card-title" id="bestCardTitle">눈여겨볼 베스트셀러 핵심 요약 (최근 3회 정상 수집 비교)</div>
-          <div class="card-note">TOP 10 · 급상승(▲5↑) · 신규 진입(NEW) · 최신 신간 강세 도서 자동 선별</div>
+          <div class="card-note">순위 / 판매지수 · 직전 정상 수집 대비 🔥 5계단 이상 상승 · NEW 신규 진입 · 지수는 판매부수와 다릅니다</div>
         </div>
         <div class="table-wrap">
           <table>
@@ -486,7 +539,7 @@ def build_html(require_today=False):
                 <th style="text-align:center;" id="colW1">-</th>
                 <th style="text-align:center;" id="colW2">-</th>
                 <th style="text-align:center;" id="colW3">-</th>
-                <th style="text-align:center;">순위 변동</th>
+                <th style="text-align:center;">순위 / 지수 변동</th>
                 <th>시장 관찰 메모</th>
               </tr>
             </thead>
@@ -498,7 +551,7 @@ def build_html(require_today=False):
       <div class="card">
         <div class="card-header">
           <div class="card-title" id="newCardTitle">눈에 띄는 최신 신간</div>
-          <div class="card-note">TOP 100 내 최근 출간 도서 자동 추출</div>
+          <div class="card-note">수집 당월·전월 표기 중 상위권과 순위·지수 상승 도서 · 미래월은 예정 1종까지</div>
         </div>
         <div class="new-grid" id="newBooksGrid"></div>
       </div>
@@ -755,7 +808,7 @@ def build_html(require_today=False):
           <tr class="${{isChecked ? 'selected-row' : ''}}">
             <td style="text-align:center;"><input type="checkbox" ${{isChecked ? 'checked' : ''}} data-id="${{esc(b.id)}}" onchange="toggleTeamBook(this.dataset.id)" style="cursor:pointer; accent-color:#7e22ce;" /></td>
             <td><span class="cat-badge ${{catClass}}">${{esc(b.category)}}</span></td>
-            <td><a class="book-title" href="${{safeLink(b.url)}}" target="_blank" rel="noopener noreferrer">${{esc(b.title)}}</a></td>
+            <td><a class="book-title" href="${{safeLink(b.url)}}" target="_blank" rel="noopener noreferrer">${{esc(b.title)}}</a><div class="book-meta">${{esc(b.rankLabel)}} ${{esc(b.signal)}}</div></td>
             <td style="text-align:center; color:#6b7280; font-size:12px;">${{showValue(v1,b.statuses[hLen-3])}}</td>
             <td style="text-align:center; color:#6b7280; font-size:12px;">${{showValue(v2,b.statuses[hLen-2])}}</td>
             <td style="text-align:center; font-weight:700; background:#faf5ff;">${{showValue(v3,b.statuses[hLen-1])}}</td>
@@ -804,7 +857,7 @@ def build_html(require_today=False):
 
       document.getElementById("trendChartTitle").textContent = `${{currentCategory}} 핵심 도서 순위 누적 추이`;
       document.getElementById("pubChartTitle").textContent = `${{currentCategory}} TOP 100 출판사별 점유 수`;
-      document.getElementById("pubChartNote").textContent = w.label;
+      document.getElementById("pubChartNote").textContent = "출판사 | 판매지수 합계 · 막대는 진입 종수";
       document.getElementById("bestCardTitle").textContent = `${{currentCategory}} 눈여겨볼 베스트셀러 핵심 요약 (최근 3회 정상 수집 비교)`;
       document.getElementById("newCardTitle").textContent = `${{currentCategory}} 눈에 띄는 최신 신간 (${{w.label}})`;
 
@@ -830,7 +883,7 @@ def build_html(require_today=False):
       pubChartInstance = new Chart(document.getElementById("pubChart"), {{
         type: "bar",
         data: {{
-          labels: pubs.map(p => p.pub),
+          labels: pubs.map(p => p.pub + "  |  " + fmtNum(p.total)),
           datasets: [{{ label:"TOP 100 도서 수", data: pubs.map(p => p.count), backgroundColor: currentCategory === "IT·모바일" ? "#2563eb" : "#059669", borderRadius: 6 }}]
         }},
         options: {{ indexAxis:"y", responsive:true, plugins:{{ legend:{{ display:false }} }}, scales:{{ x:{{ beginAtZero:true, ticks:{{ stepSize:1 }} }} }} }}
@@ -851,7 +904,7 @@ def build_html(require_today=False):
         if (!d) return `<span style="color:#9ca3af;">-</span>`;
         const info = (DATA.rankLookup[d] && DATA.rankLookup[d][currentCategory] && DATA.rankLookup[d][currentCategory][url]);
         if (!info || !info.rank) return `<span style="color:#9ca3af;">-</span>`;
-        return `<strong>${{esc(info.rank)}}위</strong>`;
+        return `<strong>${{esc(info.rank)}}위</strong><br>${{fmtNum(info.sales)}}`;
       }};
 
       document.getElementById("bestTableBody").innerHTML = rows.length ? rows.map(r => {{
@@ -867,8 +920,8 @@ def build_html(require_today=False):
             </td>
             <td style="text-align:center; font-size:12px;">${{fmtRank(d1, url)}}</td>
             <td style="text-align:center; font-size:12px;">${{fmtRank(d2, url)}}</td>
-            <td style="text-align:center; font-size:12px; background:#f9fafb;"><strong>${{esc(r["순위"])}}위</strong></td>
-            <td style="text-align:center;"><span class="diff-badge ${{diffClass}}">${{esc(r.diff_label)}}</span></td>
+            <td style="text-align:center; font-size:12px; background:#f9fafb;">${{fmtRank(d3, url)}}</td>
+            <td style="text-align:center;"><span class="diff-badge ${{diffClass}}">${{esc(r.diff_label)}}</span><br><small>${{esc(r.salesChange)}}</small></td>
             <td class="memo-text">${{esc(r.memo)}}</td>
           </tr>`;
       }}).join("") : `<tr><td colspan="7" class="empty-msg">조건에 맞는 핵심 도서가 없습니다.</td></tr>`;
@@ -881,8 +934,9 @@ def build_html(require_today=False):
         <div class="new-card">
           <div>
             <span class="cat-badge ${{catClass}}">${{currentCategory}}</span>
-            <span class="tag">${{esc(n["출간일"] || "신간")}}</span>
-            <span class="tag">현재 ${{esc(n["순위"])}}위</span>
+            <span class="tag">${{n.upcoming ? "출간 예정 표기 · " : ""}}${{esc(n["출간일"])}}</span>
+            <span class="tag">${{esc(n["순위"])}}위${{n.gain > 0 ? " ▲" + n.gain : ""}}</span>
+            <div class="book-meta">판매지수 ${{fmtNum(n["판매지수"])}}${{n.delta === null ? "" : " (" + (n.delta > 0 ? "+" : "") + fmtNum(n.delta) + ")"}}</div>
             <h3><a class="book-title" href="${{safeLink(n["상품링크"])}}" target="_blank" rel="noopener noreferrer">${{esc(n["도서명"])}}</a></h3>
             <div class="book-meta">${{esc(n["저자"])}} | ${{esc(n["출판사"])}} | ${{esc(n["판매가"] ? n["판매가"] + "원" : "-")}}</div>
           </div>
